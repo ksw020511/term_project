@@ -32,6 +32,14 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 /*
+ * [데이터 흐름]
+ *   TIM3 TRGO(20kHz) -> ADC1(PA0,PA1 스캔) -> DMA1_CH1(원형) -> 콜백(1kHz, 20스캔 평균)
+ *        -> PWM 듀티 갱신(TIM3_CH1, PA6)   : 입력 변화에 1kHz로 반응
+ *        -> PA7 토글(계측)
+ *   main 루프(GetTick 주기 분리)
+ *        -> ADC0 크기 -> LED 막대그래프(PB0~PB2)
+ *        -> USART2 출력(ADC, PWM, LED 상태)
+ *
  * [CLK 계산 근거]
  *   SYSCLK = HSI(8MHz) / 2 x PLL(16) = 4MHz x 16 = 64 MHz
  *   HCLK   = SYSCLK / AHB(1)  = 64 MHz
@@ -70,9 +78,15 @@
  *   PB0~PB2 : 외부 LED 3개 (막대그래프), PA5 = LD2 하트비트
  *   막대그래프: ADC0 > 1024 -> LED1, > 2048 -> LED2, > 3072 -> LED3 (12bit의 1/4, 2/4, 3/4)
  *   PA7     : 계측용 토글 핀. 1kHz 처리 콜백마다 반전 -> 엣지 간격 1 ms, 주기 2 ms (500 Hz)
+ *
+ * [연계 계산 근거]  ADC0 -> PWM 듀티
+ *   식  : CCR = ADC0 x ARR / 4095
+ *   대입: ADC0 = 2048 (약 1.65 V) -> CCR = 2048 x 3199 / 4095 = 1599 (정수 나눗셈)
+ *   결과: 듀티 = CCR / (ARR+1) = 1599 / 3200 = 49.97 %
+ *   범위: ADC0 = 0 -> 0 %, ADC0 = 4095 -> CCR = 3199 -> 99.97 %
+ *   갱신: DMA 콜백(1 ms)마다 CCR 갱신 -> 입력 변화에 1 kHz로 반응
  */
 #define PWM_MAX_ARR   3199                  /* TIM3 Period (.ioc 값과 동일해야 함) */
-#define PWM_TEST_CCR  1600                  /* 시험용 듀티 50% (연계 단계에서 ADC 값으로 대체) */
 #define UART_PERIOD   300                   /* UART 출력 주기 [ms] */
 #define N_CH          2                     /* ADC 채널 수 (PA0, PA1) */
 #define N_SCAN        20                    /* 20스캔 평균 -> 1kHz 갱신 */
@@ -100,6 +114,7 @@ UART_HandleTypeDef huart2;
 /* USER CODE BEGIN PV */
 static uint16_t adc_buf[BUF_LEN];           /* DMA 원형 버퍼 */
 static volatile uint32_t avg_ch[N_CH];      /* 채널별 평균값 */
+static volatile uint32_t pwm_pulse;         /* 현재 PWM CCR 값 (출력 표시용) */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -112,7 +127,7 @@ static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 static uint8_t bar_pattern(uint32_t adc0);
 static void Set_GPIO_LED3(uint8_t pattern);
-static void print_state(uint32_t adc0, uint32_t adc1, uint8_t pattern);
+static void print_state(uint32_t adc0, uint32_t adc1, uint32_t pwm, uint8_t pattern);
 static void process_half(const uint16_t *p);
 /* USER CODE END PFP */
 
@@ -159,10 +174,8 @@ int main(void)
   const char boot_msg[] = "\r\n=== System Start (ADC 1kHz / PWM 20kHz / UART 115200) ===\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)boot_msg, sizeof(boot_msg) - 1, 100);
 
-  /* PWM 시험 출력: PA6, 20kHz, 듀티 50% (듀티 고정, 연계 단계에서 ADC 연동) */
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_TEST_CCR);
-
-  /* ADC 캘리브레이션 -> DMA 수집 시작(트리거 대기) -> TIM3 시작(트리거 발생) */
+  /* ADC 캘리브레이션 -> DMA 수집 시작(트리거 대기) -> TIM3 시작(트리거 발생)
+   * PWM 듀티는 DMA 콜백(process_half)이 ADC0 값으로 갱신한다. 초기 CCR = 0 */
   HAL_ADCEx_Calibration_Start(&hadc1);
   HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buf, BUF_LEN);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
@@ -187,10 +200,10 @@ int main(void)
       Set_GPIO_LED3(bar_pattern(a0));
     }
 
-    /* UART 출력: ADC 평균값 + LED 상태 */
+    /* UART 출력: ADC 평균값 + PWM CCR + LED 상태 */
     if ((now - t_uart) >= UART_PERIOD) {
       t_uart = now;
-      print_state(a0, a1, bar_pattern(a0));
+      print_state(a0, a1, pwm_pulse, bar_pattern(a0));
     }
 
     /* 하트비트 */
@@ -484,10 +497,10 @@ static void Set_GPIO_LED3(uint8_t pattern)
 }
 
 /* USART2로 상태 출력 (snprintf + HAL_UART_Transmit, printf 미사용) */
-static void print_state(uint32_t adc0, uint32_t adc1, uint8_t pattern)
+static void print_state(uint32_t adc0, uint32_t adc1, uint32_t pwm, uint8_t pattern)
 {
   const char *bar;
-  char line[64];
+  char line[80];
   switch (pattern) {
     case 0x00: bar = "---"; break;
     case 0x01: bar = "*--"; break;
@@ -495,14 +508,15 @@ static void print_state(uint32_t adc0, uint32_t adc1, uint8_t pattern)
     case 0x07: bar = "***"; break;
     default:   bar = "???"; break;
   }
-  int n = snprintf(line, sizeof(line), "CH0=%4lu CH1=%4lu | LED:%s\r\n",
-                   (unsigned long)adc0, (unsigned long)adc1, bar);
+  int n = snprintf(line, sizeof(line), "CH0=%4lu CH1=%4lu | PWM=%4lu/%d | LED:%s\r\n",
+                   (unsigned long)adc0, (unsigned long)adc1, (unsigned long)pwm,
+                   PWM_MAX_ARR, bar);
   if (n > 0) {
     HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, 100);
   }
 }
 
-/* 1kHz 처리: PA7 토글(계측) -> 20스캔 평균 */
+/* 1kHz 처리: PA7 토글(계측) -> 20스캔 평균 -> PWM 듀티 갱신 */
 static void process_half(const uint16_t *p)
 {
   HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7);     /* AD2 계측용 (엣지 간격 1ms) */
@@ -516,6 +530,11 @@ static void process_half(const uint16_t *p)
   for (uint32_t c = 0; c < N_CH; c++) {
     avg_ch[c] = sum[c] / N_SCAN;
   }
+
+  /* ADC0(0~4095) -> PWM CCR(0~3199): 콜백(1kHz)에서 바로 반영 */
+  uint32_t pulse = (avg_ch[0] * PWM_MAX_ARR) / 4095U;
+  pwm_pulse = pulse;
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, pulse);
 }
 
 /* DMA 반/전체 완료 콜백 (HAL weak 함수 재정의) */
