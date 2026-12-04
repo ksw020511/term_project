@@ -65,13 +65,23 @@
  *   DMA   : 원형 버퍼 80 반워드 = 2ch x 20스캔 x 2(반/전체)
  *           반 버퍼(40) 완료마다 콜백 -> 1 ms 주기
  *   분해능: 12 bit, 1 LSB = 3.3 V / 4096 = 0.806 mV
+ *
+ * [GPIO 설명]
+ *   PB0~PB2 : 외부 LED 3개 (막대그래프), PA5 = LD2 하트비트
+ *   막대그래프: ADC0 > 1024 -> LED1, > 2048 -> LED2, > 3072 -> LED3 (12bit의 1/4, 2/4, 3/4)
+ *   PA7     : 계측용 토글 핀. 1kHz 처리 콜백마다 반전 -> 엣지 간격 1 ms, 주기 2 ms (500 Hz)
  */
 #define PWM_MAX_ARR   3199                  /* TIM3 Period (.ioc 값과 동일해야 함) */
-#define PWM_TEST_CCR  1600                  /* 시험용 듀티 50% (이후 연계 단계에서 ADC 값으로 대체) */
+#define PWM_TEST_CCR  1600                  /* 시험용 듀티 50% (연계 단계에서 ADC 값으로 대체) */
 #define UART_PERIOD   300                   /* UART 출력 주기 [ms] */
 #define N_CH          2                     /* ADC 채널 수 (PA0, PA1) */
 #define N_SCAN        20                    /* 20스캔 평균 -> 1kHz 갱신 */
 #define BUF_LEN       (N_CH * N_SCAN * 2)   /* 2ch x 20스캔 x 2(반/전체) = 80 반워드 */
+#define LED_PERIOD    20                    /* LED 막대그래프 갱신 주기 [ms] */
+#define HB_PERIOD     500                   /* LD2 하트비트 주기 [ms] */
+#define TH1           1024                  /* 막대그래프 임계값 (1/4) */
+#define TH2           2048                  /* (2/4) */
+#define TH3           3072                  /* (3/4) */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -94,11 +104,15 @@ static volatile uint32_t avg_ch[N_CH];      /* 채널별 평균값 */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
+static uint8_t bar_pattern(uint32_t adc0);
+static void Set_GPIO_LED3(uint8_t pattern);
+static void print_state(uint32_t adc0, uint32_t adc1, uint8_t pattern);
 static void process_half(const uint16_t *p);
 /* USER CODE END PFP */
 
@@ -135,6 +149,7 @@ int main(void)
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
+  MX_GPIO_Init();
   MX_DMA_Init();
   MX_ADC1_Init();
   MX_TIM3_Init();
@@ -144,7 +159,7 @@ int main(void)
   const char boot_msg[] = "\r\n=== System Start (ADC 1kHz / PWM 20kHz / UART 115200) ===\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)boot_msg, sizeof(boot_msg) - 1, 100);
 
-  /* PWM 시험 출력: PA6, 20kHz, 듀티 50% (듀티 고정, 이후 연계 단계에서 ADC 연동) */
+  /* PWM 시험 출력: PA6, 20kHz, 듀티 50% (듀티 고정, 연계 단계에서 ADC 연동) */
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_TEST_CCR);
 
   /* ADC 캘리브레이션 -> DMA 수집 시작(트리거 대기) -> TIM3 시작(트리거 발생) */
@@ -152,8 +167,7 @@ int main(void)
   HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buf, BUF_LEN);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
 
-  uint32_t t_uart = 0;
-  char line[64];
+  uint32_t t_led = 0, t_uart = 0, t_hb = 0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -164,15 +178,25 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     uint32_t now = HAL_GetTick();
+    uint32_t a0 = avg_ch[0];
+    uint32_t a1 = avg_ch[1];
 
-    /* UART 출력: ADC 평균값 */
+    /* ADC0 -> LED 막대그래프 */
+    if ((now - t_led) >= LED_PERIOD) {
+      t_led = now;
+      Set_GPIO_LED3(bar_pattern(a0));
+    }
+
+    /* UART 출력: ADC 평균값 + LED 상태 */
     if ((now - t_uart) >= UART_PERIOD) {
       t_uart = now;
-      int n = snprintf(line, sizeof(line), "CH0=%4lu CH1=%4lu\r\n",
-                       (unsigned long)avg_ch[0], (unsigned long)avg_ch[1]);
-      if (n > 0) {
-        HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, 100);
-      }
+      print_state(a0, a1, bar_pattern(a0));
+    }
+
+    /* 하트비트 */
+    if ((now - t_hb) >= HB_PERIOD) {
+      t_hb = now;
+      HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
     }
   }
   /* USER CODE END 3 */
@@ -387,11 +411,102 @@ static void MX_DMA_Init(void)
 
 }
 
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, LD2_Pin|GPIO_PIN_7, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : B1_Pin */
+  GPIO_InitStruct.Pin = B1_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : LD2_Pin PA7 */
+  GPIO_InitStruct.Pin = LD2_Pin|GPIO_PIN_7;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PB0 PB1 PB2 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
 /* USER CODE BEGIN 4 */
 
-/* 1kHz 처리: 20스캔 평균 */
+/* ADC0 크기 -> LED 패턴 (bit0=PB0, bit1=PB1, bit2=PB2) */
+static uint8_t bar_pattern(uint32_t adc0)
+{
+  uint8_t p = 0;
+  if (adc0 > TH1) p |= 0x01;
+  if (adc0 > TH2) p |= 0x02;
+  if (adc0 > TH3) p |= 0x04;
+  return p;
+}
+
+static void Set_GPIO_LED3(uint8_t pattern)
+{
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, (pattern & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, (pattern & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_2, (pattern & 0x04) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* USART2로 상태 출력 (snprintf + HAL_UART_Transmit, printf 미사용) */
+static void print_state(uint32_t adc0, uint32_t adc1, uint8_t pattern)
+{
+  const char *bar;
+  char line[64];
+  switch (pattern) {
+    case 0x00: bar = "---"; break;
+    case 0x01: bar = "*--"; break;
+    case 0x03: bar = "**-"; break;
+    case 0x07: bar = "***"; break;
+    default:   bar = "???"; break;
+  }
+  int n = snprintf(line, sizeof(line), "CH0=%4lu CH1=%4lu | LED:%s\r\n",
+                   (unsigned long)adc0, (unsigned long)adc1, bar);
+  if (n > 0) {
+    HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, 100);
+  }
+}
+
+/* 1kHz 처리: PA7 토글(계측) -> 20스캔 평균 */
 static void process_half(const uint16_t *p)
 {
+  HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7);     /* AD2 계측용 (엣지 간격 1ms) */
+
   uint32_t sum[N_CH] = {0};
   for (uint32_t i = 0; i < N_SCAN; i++) {
     for (uint32_t c = 0; c < N_CH; c++) {
