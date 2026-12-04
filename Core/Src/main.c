@@ -56,10 +56,22 @@
  *         오차 = (115108 - 115200) / 115200 = -0.08 %
  *   설정: 115200 bps, 8 data bit, no parity, 1 stop bit (8N1)
  *   프레임: 10 bit / 115200 = 86.8 us per byte
+ *
+ * [ADC 계산 근거]  ADC1 IN0(PA0), IN1(PA1), 스캔 모드, 외부 트리거 = TIM3 TRGO
+ *   트리거: TIM3 업데이트 이벤트 = PWM 주기 = 20 kHz (50 us 간격)
+ *   변환  : (55.5 + 12.5) cycle / 10.667 MHz = 6.375 us/ch
+ *           2ch = 12.75 us < 50 us (다음 트리거 전에 변환 완료)
+ *   평균  : 20스캔 평균 -> 20 x 50 us = 1 ms -> 채널당 1 kHz로 갱신
+ *   DMA   : 원형 버퍼 80 반워드 = 2ch x 20스캔 x 2(반/전체)
+ *           반 버퍼(40) 완료마다 콜백 -> 1 ms 주기
+ *   분해능: 12 bit, 1 LSB = 3.3 V / 4096 = 0.806 mV
  */
 #define PWM_MAX_ARR   3199                  /* TIM3 Period (.ioc 값과 동일해야 함) */
-#define PWM_TEST_CCR  1600                  /* 시험용 듀티 50% (이후 단계에서 ADC 값으로 대체) */
-#define UART_PERIOD   500                   /* 시험 출력 주기 [ms] */
+#define PWM_TEST_CCR  1600                  /* 시험용 듀티 50% (이후 연계 단계에서 ADC 값으로 대체) */
+#define UART_PERIOD   300                   /* UART 출력 주기 [ms] */
+#define N_CH          2                     /* ADC 채널 수 (PA0, PA1) */
+#define N_SCAN        20                    /* 20스캔 평균 -> 1kHz 갱신 */
+#define BUF_LEN       (N_CH * N_SCAN * 2)   /* 2ch x 20스캔 x 2(반/전체) = 80 반워드 */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -76,15 +88,18 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-
+static uint16_t adc_buf[BUF_LEN];           /* DMA 원형 버퍼 */
+static volatile uint32_t avg_ch[N_CH];      /* 채널별 평균값 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+static void MX_DMA_Init(void);
+static void MX_ADC1_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
-
+static void process_half(const uint16_t *p);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -120,19 +135,24 @@ int main(void)
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
+  MX_DMA_Init();
+  MX_ADC1_Init();
   MX_TIM3_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-  /* PWM 시험 출력: PA6, 20kHz, 듀티 50% */
-  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_TEST_CCR);
-  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
-
   /* UART 부팅 메시지 */
-  const char boot_msg[] = "\r\n=== System Start (UART 115200 8N1) ===\r\n";
+  const char boot_msg[] = "\r\n=== System Start (ADC 1kHz / PWM 20kHz / UART 115200) ===\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t *)boot_msg, sizeof(boot_msg) - 1, 100);
 
+  /* PWM 시험 출력: PA6, 20kHz, 듀티 50% (듀티 고정, 이후 연계 단계에서 ADC 연동) */
+  __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_TEST_CCR);
+
+  /* ADC 캘리브레이션 -> DMA 수집 시작(트리거 대기) -> TIM3 시작(트리거 발생) */
+  HAL_ADCEx_Calibration_Start(&hadc1);
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buf, BUF_LEN);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+
   uint32_t t_uart = 0;
-  uint32_t cnt = 0;
   char line[64];
   /* USER CODE END 2 */
 
@@ -145,10 +165,11 @@ int main(void)
     /* USER CODE BEGIN 3 */
     uint32_t now = HAL_GetTick();
 
-    /* UART 시험 출력: 500ms마다 카운터 */
+    /* UART 출력: ADC 평균값 */
     if ((now - t_uart) >= UART_PERIOD) {
       t_uart = now;
-      int n = snprintf(line, sizeof(line), "UART OK cnt=%lu\r\n", (unsigned long)cnt++);
+      int n = snprintf(line, sizeof(line), "CH0=%4lu CH1=%4lu\r\n",
+                       (unsigned long)avg_ch[0], (unsigned long)avg_ch[1]);
       if (n > 0) {
         HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, 100);
       }
@@ -200,6 +221,62 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_ADC1_Init(void)
+{
+
+  /* USER CODE BEGIN ADC1_Init 0 */
+
+  /* USER CODE END ADC1_Init 0 */
+
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  /* USER CODE BEGIN ADC1_Init 1 */
+
+  /* USER CODE END ADC1_Init 1 */
+
+  /** Common config
+  */
+  hadc1.Instance = ADC1;
+  hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T3_TRGO;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.NbrOfConversion = 2;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_0;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_55CYCLES_5;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Regular Channel
+  */
+  sConfig.Channel = ADC_CHANNEL_1;
+  sConfig.Rank = ADC_REGULAR_RANK_2;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN ADC1_Init 2 */
+
+  /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
@@ -294,7 +371,48 @@ static void MX_USART2_UART_Init(void)
 
 }
 
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Channel1_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
+
+}
+
 /* USER CODE BEGIN 4 */
+
+/* 1kHz 처리: 20스캔 평균 */
+static void process_half(const uint16_t *p)
+{
+  uint32_t sum[N_CH] = {0};
+  for (uint32_t i = 0; i < N_SCAN; i++) {
+    for (uint32_t c = 0; c < N_CH; c++) {
+      sum[c] += p[i * N_CH + c];
+    }
+  }
+  for (uint32_t c = 0; c < N_CH; c++) {
+    avg_ch[c] = sum[c] / N_SCAN;
+  }
+}
+
+/* DMA 반/전체 완료 콜백 (HAL weak 함수 재정의) */
+void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc->Instance == ADC1) process_half(&adc_buf[0]);
+}
+
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  if (hadc->Instance == ADC1) process_half(&adc_buf[BUF_LEN / 2]);
+}
 
 /* USER CODE END 4 */
 
