@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,9 +47,19 @@
  *   설정: TIM3 PSC = 0, ARR = 3199
  *   듀티: CCR = D(%) x (ARR+1) / 100,  D = 50% -> CCR = 1600
  *   분해능: 1/3200 ~= 11.6 bit
+ *
+ * [UART 계산 근거]  USART2 = PA2(TX), PA3(RX), APB1 = 32 MHz
+ *   식  : USARTDIV = f_PCLK1 / (16 x baud),  BRR = mantissa<<4 | fraction
+ *   대입: 32 MHz / (16 x 115200) = 17.361
+ *         mantissa = 17 (0x11), fraction = round(0.361 x 16) = 6
+ *   결과: BRR = 0x116, 실제 baud = 32 MHz / (16 x 17.375) = 115108 bps
+ *         오차 = (115108 - 115200) / 115200 = -0.08 %
+ *   설정: 115200 bps, 8 data bit, no parity, 1 stop bit (8N1)
+ *   프레임: 10 bit / 115200 = 86.8 us per byte
  */
 #define PWM_MAX_ARR   3199                  /* TIM3 Period (.ioc 값과 동일해야 함) */
 #define PWM_TEST_CCR  1600                  /* 시험용 듀티 50% (이후 단계에서 ADC 값으로 대체) */
+#define UART_PERIOD   500                   /* 시험 출력 주기 [ms] */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -72,6 +82,7 @@ UART_HandleTypeDef huart2;
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_TIM3_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -110,10 +121,19 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_TIM3_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   /* PWM 시험 출력: PA6, 20kHz, 듀티 50% */
   __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, PWM_TEST_CCR);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+
+  /* UART 부팅 메시지 */
+  const char boot_msg[] = "\r\n=== System Start (UART 115200 8N1) ===\r\n";
+  HAL_UART_Transmit(&huart2, (uint8_t *)boot_msg, sizeof(boot_msg) - 1, 100);
+
+  uint32_t t_uart = 0;
+  uint32_t cnt = 0;
+  char line[64];
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -123,6 +143,16 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    uint32_t now = HAL_GetTick();
+
+    /* UART 시험 출력: 500ms마다 카운터 */
+    if ((now - t_uart) >= UART_PERIOD) {
+      t_uart = now;
+      int n = snprintf(line, sizeof(line), "UART OK cnt=%lu\r\n", (unsigned long)cnt++);
+      if (n > 0) {
+        HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)n, 100);
+      }
+    }
   }
   /* USER CODE END 3 */
 }
@@ -228,6 +258,39 @@ static void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 2 */
   HAL_TIM_MspPostInit(&htim3);
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
 
 }
 
